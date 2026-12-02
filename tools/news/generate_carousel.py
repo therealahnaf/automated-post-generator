@@ -129,7 +129,7 @@ def render_planned(args: argparse.Namespace, payload: dict) -> int:
     plan = news_media_plan.read_resolved(Path(payload["media_plan"]))
     slides = plan["slides"]
     descriptions = validate_descriptions(payload.get("short_descriptions") or [], "english")
-    detail_count = sum(1 for slide in slides if slide["kind"] == "detail")
+    detail_count = sum(1 for slide in slides if slide["kind"] in ("detail", "summary"))
     if len(descriptions) != detail_count:
         raise ValueError(f"The media plan has {detail_count} text slides but the copy has {len(descriptions)} segments.")
     source_text = news_description.read_tweet_text(args.tweet_json)
@@ -149,14 +149,16 @@ def render_planned(args: argparse.Namespace, payload: dict) -> int:
     secondary_paths: list[Path] = []
     used_images: list[Path] = []
     for index, slide in enumerate(slides, start=2):
-        options = {"index": index, "count": count, "highlight": highlight, "seed": seed, "credit": slide["credit"]}
-        if slide["kind"] == "detail":
+        options = {"index": index, "count": count, "highlight": highlight, "seed": seed, "credit": slide.get("credit")}
+        if slide["kind"] == "summary":
+            image = cinema_post.render_summary(next(texts), index=index, count=count, highlight=highlight, seed=seed)
+        elif slide["kind"] == "detail":
             image = cinema_post.render_detail(next(texts), Path(slide["path"]), **options)
         elif slide["kind"] == "photo":
             image = cinema_post.render_photo(Path(slide["path"]), **options)
         else:
             image = cinema_post.render_quote(slide["text"], **options)
-        if slide["kind"] != "quote":
+        if slide["kind"] not in ("quote", "summary"):
             used_images.append(Path(slide["path"]))
         output_path = args.output_dir / f"{index:02d}-{slide['kind']}-{index - 1}.png"
         image.save(output_path, format="PNG", optimize=True)
@@ -176,7 +178,7 @@ def render_planned(args: argparse.Namespace, payload: dict) -> int:
     )
     metadata_path = args.output_dir / "carousel.json"
     metadata_path.write_text(json.dumps({**asdict(metadata), "media_plan": payload["media_plan"],
-                                         "credits": [slide["credit"] for slide in slides]},
+                                         "credits": [slide.get("credit") for slide in slides]},
                                         ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(primary_path.resolve())
     for path in secondary_paths:

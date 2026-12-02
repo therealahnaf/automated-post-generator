@@ -340,13 +340,15 @@ def main(argv: list[str] | None = None) -> int:
         media_plan = load_media_plan(args.media_plan) if args.media_plan else None
         if media_plan is not None:
             detail_slides = [slide for slide in media_plan["slides"] if slide["kind"] == "detail"]
+            summaries = sum(1 for slide in media_plan["slides"] if slide["kind"] == "summary")
             plan = NewsCarouselPlan(
                 mode="plan",
                 secondary_source_images=[slide["path"] for slide in detail_slides],
                 primary_feature_image=media_plan["cover"]["path"] if media_plan["cover"] else None,
             )
-            count = len(detail_slides)
-            image_contexts = [slide.get("context") or "an image from the story" for slide in detail_slides]
+            count = len(detail_slides) + summaries
+            image_contexts = ([slide.get("context") or "an image from the story" for slide in detail_slides]
+                              if detail_slides else None)
         else:
             plan = build_carousel_plan(args.tweet_json, args.post_metadata)
             count = required_description_count(plan)

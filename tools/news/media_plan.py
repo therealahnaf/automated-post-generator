@@ -151,7 +151,7 @@ def read_resolved(path: Path) -> dict:
     if not isinstance(payload, dict) or "slides" not in payload or "cover" not in payload:
         raise ValueError(f"{path} is not a resolved media plan; run media_plan.py first.")
     for item in [payload["cover"], *payload["slides"]]:
-        if item and item.get("kind") != "quote" and not Path(item["path"]).is_file():
+        if item and item.get("kind") not in ("quote", "summary") and not Path(item["path"]).is_file():
             raise ValueError(f"Media plan image is missing: {item['path']}")
     return payload
 
@@ -163,13 +163,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-media", type=Path, required=True, help="The collector's source-media.json.")
     parser.add_argument("--plan", type=Path, required=True, help="The agent's media-plan.json.")
     parser.add_argument("--output", type=Path, help="Defaults to media-plan.resolved.json beside the plan.")
+    parser.add_argument("--allow-quotes", action="store_true",
+                        help="Keep quote slides. By default they are dropped: the collected sentences are mostly "
+                             "marketing, specs or background, and a weak quote under a big quote mark looks wrong.")
     parser.add_argument("--allow-photo-slides", action="store_true",
                         help="Honour photo-only slides. By default every image slide gets a story segment, as news "
                              "v1 always had (the user wants a heading under every image).")
     args = parser.parse_args(argv)
     try:
-        resolved = resolve(json.loads(args.plan.read_text(encoding="utf-8-sig")), load_manifest(args.source_media),
-                           text_on_images=not args.allow_photo_slides)
+        plan = json.loads(args.plan.read_text(encoding="utf-8-sig"))
+        if not args.allow_quotes and isinstance(plan, dict) and isinstance(plan.get("slides"), list):
+            plan["slides"] = [slide for slide in plan["slides"] if not (isinstance(slide, dict) and "quote" in slide)]
+        resolved = resolve(plan, load_manifest(args.source_media), text_on_images=not args.allow_photo_slides)
+        if not resolved["slides"]:
+            # Every post gets at least one card after the cover: the old v1 summary card, text on the backdrop.
+            resolved["slides"] = [{"kind": "summary", "id": "summary", "credit": None}]
     except (OSError, ValueError, KeyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

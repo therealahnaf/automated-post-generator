@@ -192,20 +192,28 @@ class MediaPlanTests(unittest.TestCase):
                          ["Image via X", "Image: GitHub", "Source: NVIDIA Newsroom"])
         self.assertEqual(resolved["slides"][2]["text"], "The Board believes Jensen is the right person to lead NVIDIA.")
 
-    def test_the_v1_command_puts_text_under_every_image(self) -> None:
+    def resolve_with_command(self, root: Path, plan: dict, *flags: str) -> list[dict]:
+        (root / "source-media.json").write_text(json.dumps(manifest_for(root)), encoding="utf-8")
+        (root / "media-plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(media_plan.main(["--source-media", str(root / "source-media.json"),
+                                              "--plan", str(root / "media-plan.json"), *flags]), 0)
+        return json.loads((root / "media-plan.resolved.json").read_text(encoding="utf-8"))["slides"]
+
+    def test_the_v1_command_puts_text_under_every_image_and_drops_quotes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "source-media.json").write_text(json.dumps(manifest_for(root)), encoding="utf-8")
-            plan = root / "media-plan.json"
-            plan.write_text(json.dumps({"cover": "s1", "slides": [{"image": "s2"}, {"quote": "q1"}]}), encoding="utf-8")
-            arguments = ["--source-media", str(root / "source-media.json"), "--plan", str(plan)]
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(media_plan.main(arguments), 0)
-                kinds = [slide["kind"] for slide in json.loads((root / "media-plan.resolved.json").read_text(encoding="utf-8"))["slides"]]
-                self.assertEqual(kinds, ["detail", "quote"])
-                self.assertEqual(media_plan.main([*arguments, "--allow-photo-slides"]), 0)
-                kinds = [slide["kind"] for slide in json.loads((root / "media-plan.resolved.json").read_text(encoding="utf-8"))["slides"]]
-                self.assertEqual(kinds, ["photo", "quote"])
+            plan = {"cover": "s1", "slides": [{"image": "s2"}, {"quote": "q1"}]}
+            self.assertEqual([slide["kind"] for slide in self.resolve_with_command(root, plan)], ["detail"])
+            self.assertEqual([slide["kind"] for slide in self.resolve_with_command(
+                root, plan, "--allow-photo-slides", "--allow-quotes")], ["photo", "quote"])
+
+    def test_a_plan_left_without_slides_gets_a_summary_card(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for plan in ({"cover": "s1", "slides": []}, {"cover": "s1", "slides": [{"quote": "q1"}]}):
+                slides = self.resolve_with_command(root, plan)
+                self.assertEqual([slide["kind"] for slide in slides], ["summary"])
 
     def test_rejects_bad_plans(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -278,6 +286,39 @@ class PlannedCarouselTests(unittest.TestCase):
             for path in [carousel["primary_image"], *carousel["secondary_images"]]:
                 with Image.open(path) as card:
                     self.assertEqual(card.size, (1080, 1350))
+
+    def test_a_summary_slide_renders_the_text_only_card(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tweet = write_tweet(root, photos=0)
+            manifest = manifest_for(root)
+            plan_path = root / "media-plan.resolved.json"
+            resolved = media_plan.resolve({"cover": "s1", "slides": []}, manifest)
+            resolved["slides"] = [{"kind": "summary", "id": "summary", "credit": None}]
+            plan_path.write_text(json.dumps(resolved), encoding="utf-8")
+            primary = root / "primary.png"
+            self.assertEqual(generate_post.main([
+                "NVIDIA reinstated Jensen Huang.", "--headline", "NVIDIA Reinstates Jensen Huang as CEO",
+                "--tweet-json", str(tweet), "--style", "cinema", "--media-plan", str(plan_path),
+                "--output", str(primary)]), 0)
+            description = root / "description.txt"
+            description.write_text("NVIDIA's board reinstated Jensen Huang.\n\nSources:\nNVIDIA", encoding="utf-8")
+            copy_path = root / "copy.json"
+            with patch.object(generate_carousel_copy.news_description, "require_api_key"), \
+                    patch.object(generate_carousel_copy.news_description, "make_client"), \
+                    patch.object(generate_carousel_copy, "generate_short_descriptions",
+                                 return_value=["The board voted unanimously after meetings with Huang."]) as writer:
+                self.assertEqual(generate_carousel_copy.main([
+                    "--tweet-json", str(tweet), "--post-metadata", str(primary.with_suffix(".json")),
+                    "--description-file", str(description), "--output", str(copy_path),
+                    "--media-plan", str(plan_path)]), 0)
+            self.assertEqual(writer.call_args.args[4], 1)
+            package = root / "package"
+            self.assertEqual(generate_carousel.main([
+                "--tweet-json", str(tweet), "--primary-image", str(primary), "--copy-json", str(copy_path),
+                "--output-dir", str(package)]), 0)
+            carousel = json.loads((package / "carousel.json").read_text(encoding="utf-8"))
+            self.assertEqual([Path(path).name for path in carousel["secondary_images"]], ["02-summary-1.png"])
 
     def test_without_a_plan_nothing_changes(self) -> None:
         parser = generate_post.build_parser()
