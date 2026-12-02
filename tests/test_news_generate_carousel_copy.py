@@ -60,13 +60,13 @@ class NewsGenerateCarouselCopyTests(unittest.TestCase):
         self.assertEqual(plan.mode, "fallback")
         self.assertEqual(generate_carousel_copy.required_description_count(plan), 1)
 
-    def test_one_embedded_photo_produces_no_secondary_card(self) -> None:
+    def test_one_embedded_photo_still_gets_a_summary_card(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             tweet, metadata, _ = self.make_fixture(root, 1, 0)
             plan = generate_carousel_copy.build_carousel_plan(tweet, metadata)
-        self.assertEqual(plan.mode, "none")
-        self.assertEqual(generate_carousel_copy.required_description_count(plan), 0)
+        self.assertEqual(plan.mode, "fallback")
+        self.assertEqual(generate_carousel_copy.required_description_count(plan), 1)
 
     def test_generation_uses_fixed_model_and_exact_count(self) -> None:
         calls = []

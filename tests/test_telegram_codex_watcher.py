@@ -650,7 +650,7 @@ class TelegramCodexWatcherTests(unittest.TestCase):
                 "--ask-for-approval",
                 "never",
                 "--model",
-                "gpt-6-luna",
+                "gpt-6.1-terra",
                 "--config",
                 'model_reasoning_effort="medium"',
             ],

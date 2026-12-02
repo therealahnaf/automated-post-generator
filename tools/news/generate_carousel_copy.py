@@ -131,8 +131,9 @@ def build_carousel_plan(
 
     secondary = brand_tweet_images.select_secondary_images(photos, primary_feature)
     secondary = secondary[:MAX_SECONDARY_CARDS]
+    # When the only photo is already on the cover, the post still gets a card after it: the summary card.
     return NewsCarouselPlan(
-        mode="media" if secondary else "none",
+        mode="media" if secondary else "fallback",
         secondary_source_images=[str(path) for path in secondary],
         primary_feature_image=str(primary_feature) if primary_feature else None,
     )

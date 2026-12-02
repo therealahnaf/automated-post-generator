@@ -1,3 +1,5 @@
+import io
+import contextlib
 import json
 import os
 import sqlite3
@@ -101,36 +103,25 @@ class SlideCopyImageTests(unittest.TestCase):
 
 
 def make_job(root: Path) -> pipeline.Job:
+    """A post with no photos: the cover uses the saved background and the one card after it is the summary card."""
     root.mkdir(parents=True, exist_ok=True)
     job = pipeline.Job(root)
     (root / "media").mkdir()
-    photo = picture(root / "media" / "photo-1.png", (30, 120, 60))
     job.tweet.write_text(json.dumps({
         "requested_urls": ["https://x.com/nvidianewsroom/status/2124865060397019480"],
         "workflow_type": "news", "headline_highlight": "red", "post_language": "english",
         "platform_languages": {"facebook": "english", "instagram": "english"},
         "facebook_language": "english", "instagram_language": "english",
         "items": [{"id": "2124865060397019480", "text": "NVIDIA Board reinstates Jensen Huang.",
-                   "url": "https://x.com/nvidianewsroom/status/2124865060397019480",
-                   "downloaded_photos": [{"local_path": "media/photo-1.png"}]}],
+                   "url": "https://x.com/nvidianewsroom/status/2124865060397019480"}],
     }), encoding="utf-8")
+    picture(job.primary.with_name("primary-background.png"), (40, 40, 60), (1080, 1350))
     job.brief.write_text(json.dumps(GOOD_BRIEF), encoding="utf-8")
     job.headline.write_text(json.dumps({"headline": "NVIDIA Reinstates Jensen Huang as CEO"}), encoding="utf-8")
     job.finalized.write_text("NVIDIA's board reinstated Jensen Huang as CEO.\n\nSources:\nNVIDIA Newsroom\n",
                              encoding="utf-8")
     job.sources.write_text(json.dumps({"urls": ["https://nvidianews.nvidia.com/x"]}), encoding="utf-8")
-    job.source_media.mkdir()
-    portrait = picture(job.source_media / "s1.png", (150, 40, 40), (1200, 1200))
-    job.source_media.joinpath("source-media.json").write_text(json.dumps({
-        "tweet_photos": [{"id": "t1", "path": str(photo), "size": [1200, 900], "logo": False, "similar_to": []}],
-        "images": [{"id": "s1", "path": str(portrait), "publisher": "NVIDIA Newsroom", "caption": "Jensen Huang",
-                    "alt": "", "size": [1200, 1200], "logo": False, "similar_to": []}],
-        "quotes": [{"id": "q1", "text": "The Board believes Jensen is the right person to lead NVIDIA.",
-                    "publisher": "NVIDIA Newsroom"}],
-    }), encoding="utf-8")
-    job.plan.write_text(json.dumps({"cover": {"image": "s1", "fill": True},
-                                    "slides": [{"image": "t1", "text": True}, {"quote": "q1"}]}), encoding="utf-8")
-    job.copy.write_text(json.dumps({"workflow_type": "news", "copy_language": "english", "mode": "plan",
+    job.copy.write_text(json.dumps({"workflow_type": "news", "copy_language": "english", "mode": "fallback",
                                     "secondary_source_images": [], "primary_feature_image": None,
                                     "short_descriptions": ["The board voted unanimously after an internal review."]}),
                         encoding="utf-8")
@@ -148,19 +139,19 @@ class PipelineTests(unittest.TestCase):
             with patch.dict(os.environ, environment):
                 self.assertEqual(pipeline.main(["rebuild"]), 0)
             carousel = json.loads((job.package / "carousel.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(carousel["secondary_images"]), 2)
-            self.assertEqual(carousel["credits"], ["Image via X", "Source: NVIDIA Newsroom"])
+            self.assertEqual(len(carousel["secondary_images"]), 1)  # the summary card; no source images or quotes
             self.assertTrue(receipt.is_file())
             preview = next((root / "dev" / "previews").iterdir())
-            self.assertEqual(len(list(preview.glob("*.png"))), 3)
-            self.assertEqual(len(job.state()["slides"]), 3)
+            self.assertEqual(len(list(preview.glob("*.png"))), 2)
+            self.assertEqual(len(job.state()["slides"]), 2)
 
-    def test_rebuild_rejects_an_invalid_plan_with_the_reason(self) -> None:
+    def test_rebuild_stops_on_an_empty_headline(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             job = make_job(root / "job")
-            job.plan.write_text(json.dumps({"cover": "s9", "slides": []}), encoding="utf-8")
-            with patch.dict(os.environ, {"BITS_TODAY_JOB_DIR": str(job.dir), "BITS_TODAY_DEV_DIR": str(root / "dev")}):
+            job.headline.write_text(json.dumps({"headline": " "}), encoding="utf-8")
+            with patch.dict(os.environ, {"BITS_TODAY_JOB_DIR": str(job.dir), "BITS_TODAY_DEV_DIR": str(root / "dev")}), \
+                    contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(pipeline.main(["rebuild"]), 1)
 
     def test_publish_reuses_facebook_hosted_images_for_instagram(self) -> None:

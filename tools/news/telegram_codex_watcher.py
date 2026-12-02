@@ -52,7 +52,7 @@ CRON_END = "# END bits-today telegram codex queue"
 ACTIVE_STATUSES = ("generating", "revising", "publishing")
 WORKFLOW_TYPES = ("news", "model", "product", "informative", "reel", "meme", "collection", "auto")
 POST_LANGUAGES = ("english", "bangla")
-CODEX_MODEL = "gpt-6-luna"
+CODEX_MODEL = "gpt-6.1-terra"
 CODEX_MODEL_REASONING_EFFORT = "medium"
 WORKFLOW_LABELS = {
     "news": "News",

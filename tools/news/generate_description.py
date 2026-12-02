@@ -100,17 +100,25 @@ def normalize_source_text(value: str) -> str:
 
 
 def require_api_key() -> None:
-    if not os.environ.get("OPENAI_API_KEY"):
-        raise RuntimeError("OPENAI_API_KEY is not set in .env or the shell.")
+    if not (os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY")):
+        raise RuntimeError("Neither OPENROUTER_API_KEY nor OPENAI_API_KEY is set in .env or the shell.")
 
 
 def make_client() -> Any:
+    """The copywriting client: Claude Opus 5.5 through OpenRouter when its key is set (tools/news/copy_model.py),
+    otherwise OpenAI directly."""
     try:
         from openai import OpenAI
     except ImportError as exc:
         raise RuntimeError(
             "The openai package is missing. Run: python -m pip install -r requirements.txt"
         ) from exc
+    try:
+        from . import copy_model
+    except ImportError:
+        from tools.news import copy_model
+    if copy_model.available():
+        return copy_model.CopyClient()
     return OpenAI()
 
 

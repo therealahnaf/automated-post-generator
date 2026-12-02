@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """News v2: research by one Codex session, everything else by a fixed chain of scripts.
 
-  start --url <x status url>   fetch -> research session -> headline -> description -> sources -> media ->
-                               cover -> slide text -> carousel -> captions -> Telegram preview
-  revise --feedback <text>     resume the post's research session with the feedback, every current slide and the
-                               media contact sheet attached; the agent edits the job's inputs and runs `rebuild`
-  rebuild [--new-copy] [--new-plan] [--recollect] [--new-description]
+  start --url <x status url>   fetch -> research session -> description -> sources -> headline (script) ->
+                               cover -> card text -> carousel -> captions -> Telegram preview. Media are only the X
+                               post's own photos and its thread's, as in news v1; no quote cards.
+  revise --feedback <text>     resume the post's research session with the feedback and every current card
+                               attached; the agent edits the job's inputs itself and runs `rebuild`
+  rebuild [--new-copy] [--new-description]
                                re-render from the job's inputs and resend the preview (the agent's only command)
   publish                      after `yes`: Facebook, then Instagram with the same hosted images; no agent
   use v1|v2                    choose which news pipeline new watcher jobs use
@@ -30,12 +31,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.news import generate_description as news_description  # noqa: E402
-from tools.news import media_plan  # noqa: E402
 from tools.news_v2 import brief as research_brief  # noqa: E402
 
 PY = sys.executable
 SELECTION = ROOT / ".automation" / "news-pipeline"
-CODEX_MODEL = os.getenv("BITS_TODAY_CODEX_MODEL", "gpt-6-luna")
+CODEX_MODEL = os.getenv("BITS_TODAY_CODEX_MODEL", "gpt-6.1-terra")
 DESCRIPTION_TOKENS = 1500  # the description script's own default
 
 RESEARCH_PROMPT = """Read tools/news_v2/RESEARCH.md and follow it exactly.
@@ -44,28 +44,24 @@ The X post for this job is {url}. It has been fetched to $BITS_TODAY_JOB_DIR/twe
 $BITS_TODAY_JOB_DIR/media/. This turn is research only: end once research-brief.json validates."""
 
 REVISION_PROMPT = """The user replied to the Telegram preview of this post with revision feedback. Attached, in
-order: every slide of the current preview (the first is the headline card), then the contact sheet of all collected
-media (t# are the X post's photos, s# are images from primary sources; logos and duplicates are labelled).
+order: every card of the current preview (the first is the headline card).
 
 USER FEEDBACK START
 {feedback}
 USER FEEDBACK END
 
-Make exactly the changes the user asked for, using your research. You may edit only these files in
-$BITS_TODAY_JOB_DIR:
-- headline.json: its "headline" field.
-- copy.json: "short_descriptions", the text of each story slide in order, at most 160 characters each.
-- media-plan.json: the cover and slides, by the IDs on the contact sheet, following step 7 of
-  tools/news/WORKFLOW.md. To get new images, add official pages to "media_pages" in research-brief.json and use
-  --recollect.
+Make exactly the changes the user asked for, using your research. When the user gives a headline or words, use
+them as written; otherwise write the change yourself. You may edit only these files in $BITS_TODAY_JOB_DIR:
+- headline.json: its "headline" field (write it yourself; no script writes it on a revision).
+- copy.json: "short_descriptions", the text of each card after the cover, in order, at most 160 characters each.
 - finalized.txt: the caption text above its "Sources:" block.
 - research-brief.json: facts and sources, when the feedback needs more research.
+The cards use the X post's own photos (and its thread's) in order, exactly as fetched; there are no other images
+to choose from.
 
 Then rebuild and resend the preview with exactly one command:
-  python tools/news_v2/pipeline.py rebuild [--new-copy] [--new-plan] [--recollect] [--new-description]
-  --new-copy          write fresh slide text (when the slides should change and you did not write them yourself)
-  --new-plan          let the picker choose the media again
-  --recollect         collect media again after adding media_pages
+  python tools/news_v2/pipeline.py rebuild [--new-copy] [--new-description]
+  --new-copy          write fresh card text (when the cards should change and you did not write them yourself)
   --new-description   rewrite the caption from the brief
 Do not render, send or publish anything any other way, and never draw or generate images. If rebuild prints an
 error, fix the file it names and run it again. End with one line saying what changed."""
@@ -225,7 +221,9 @@ def research(job: Job, url: str) -> dict:
 
 # ---------------------------------------------------------------------------------------------- script chain
 def write_headline(job: Job) -> str:
-    run(job, [PY, "tools/news_v2/headline.py", "--tweet-json", str(job.tweet), "--brief", str(job.brief),
+    """The first headline only (tools/news/headline.py): the tweet, its thread and quote, the finalized description
+    with the research, and the tweet's photos. Revisions are the agent's, from the user's words."""
+    run(job, [PY, "tools/news/headline.py", "--tweet-json", str(job.tweet), "--description", str(job.finalized),
               "--output", str(job.headline)], "headline")
     headline = read_json(job.headline)["headline"]
     progress(job, "headline", headline)
@@ -254,54 +252,32 @@ def write_description(job: Job, brief: dict) -> None:
     progress(job, "description")
 
 
-def collect(job: Job, brief: dict) -> None:
-    pages = [flag for url in brief.get("media_pages", []) for flag in ("--media-page", url)]
-    run(job, [PY, "tools/news/collect_source_media.py", "--tweet-json", str(job.tweet), "--sources", str(job.sources),
-              *pages, "--output-dir", str(job.source_media)], "collect source media")
-    manifest = read_json(job.source_media / "source-media.json")
-    progress(job, "media_ready", f"{len(manifest['tweet_photos'])} post photos, {len(manifest['images'])} source images")
-
-
-def pick(job: Job, headline: str) -> None:
-    output = run(job, [PY, "tools/news_v2/pick_media.py", "--source-media", str(job.source_media / "source-media.json"),
-                       "--headline", headline, "--brief", str(job.brief), "--output", str(job.plan)], "media plan")
-    log(job, output.strip()[-400:])
-
-
-def resolve_plan(job: Job) -> dict:
-    """Re-check the plan (the agent may have edited it) and write the resolved copy the renderers read."""
-    try:
-        resolved = media_plan.resolve(read_json(job.plan), media_plan.load_manifest(job.source_media / "source-media.json"))
-    except (ValueError, KeyError, OSError) as exc:
-        raise StepError(f"media-plan.json is invalid: {exc}")
-    job.resolved.write_text(json.dumps(resolved, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return resolved
-
-
 def build(job: Job, *, new_copy: bool) -> list[Path]:
-    """Cover, slide text, carousel, captions and the Telegram preview, from the job's current inputs."""
+    """Cover, card text, carousel, captions and the Telegram preview, from the job's current inputs. Media are the
+    X post's own photos and its thread's, in order, as in news v1: the first goes on the cover, each other one gets a
+    card with its text, and a post with nothing left after the cover gets the summary card."""
+    from tools.news import generate_carousel_copy
+
     progress(job, "generating_items")
     brief = research_brief.load(job.brief)
     headline = read_json(job.headline)["headline"].strip()
     if not headline:
         raise StepError("headline.json has an empty headline.")
-    resolved = resolve_plan(job)
     cover = [PY, "tools/news/generate_post.py", brief["summary"], "--headline", headline, "--tweet-json", str(job.tweet),
-             "--style", "cinema", "--media-plan", str(job.resolved), "--output", str(job.primary)]
+             "--style", "cinema", "--output", str(job.primary)]
     background = job.primary.with_name("primary-background.png")
     if background.is_file():
         cover += ["--background-input", str(background)]
     run(job, cover, "cover")
 
-    text_slides = sum(1 for slide in resolved["slides"] if slide["kind"] == "detail")
+    plan = generate_carousel_copy.build_carousel_plan(job.tweet, job.primary.with_suffix(".json"))
+    wanted = generate_carousel_copy.required_description_count(plan)
     existing = read_json(job.copy) if job.copy.is_file() else {}
-    if new_copy or len(existing.get("short_descriptions", [])) != text_slides or existing.get("mode") != "plan":
+    if (new_copy or existing.get("mode") != plan.mode or len(existing.get("short_descriptions", [])) != wanted
+            or existing.get("secondary_source_images", []) != plan.secondary_source_images):
         run(job, [PY, "tools/news/generate_carousel_copy.py", "--tweet-json", str(job.tweet), "--post-metadata",
                   str(job.primary.with_suffix(".json")), "--description-file", str(job.finalized), "--output",
-                  str(job.copy), "--media-plan", str(job.resolved)], "slide text")
-    else:
-        existing["media_plan"] = str(job.resolved.resolve())
-        job.copy.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                  str(job.copy)], "card text")
     if job.package.is_dir():
         shutil.rmtree(job.package)
     run(job, [PY, "tools/news/generate_carousel.py", "--tweet-json", str(job.tweet), "--primary-image", str(job.primary),
@@ -343,10 +319,10 @@ def command_start(args: argparse.Namespace) -> int:
         brief = research(job, args.url) if not args.brief else json.loads(Path(args.brief).read_text(encoding="utf-8-sig"))
         if args.brief:
             shutil.copy2(args.brief, job.brief)
-        headline = write_headline(job)
         write_description(job, brief)
-        collect(job, brief)
-        pick(job, headline)
+        headline = write_headline(job)
+        photos = len(item.get("downloaded_photos") or [])
+        progress(job, "media_ready", f"{photos} photo{'s' if photos != 1 else ''} from the post")
         slides = build(job, new_copy=True)
     except StepError as exc:
         progress(job, "failed", str(exc))
@@ -362,10 +338,6 @@ def command_rebuild(args: argparse.Namespace) -> int:
         brief = research_brief.load(job.brief)
         if args.new_description:
             write_description(job, brief)
-        if args.recollect:
-            collect(job, brief)
-        if args.recollect or args.new_plan:
-            pick(job, read_json(job.headline)["headline"])
         slides = build(job, new_copy=args.new_copy)
     except (StepError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -381,9 +353,6 @@ def command_revise(args: argparse.Namespace) -> int:
         return 1
     receipt = Path(os.getenv("TELEGRAM_PREVIEW_RECEIPT_PATH", "") or job.dir / "missing-receipt")
     images = [Path(path) for path in job.state().get("slides", []) if Path(path).is_file()]
-    sheet = job.source_media / "contact-sheet.jpg"
-    if sheet.is_file():
-        images.append(sheet)
     progress(job, "revision", args.feedback[:200])
     try:
         codex_turn(job, REVISION_PROMPT.format(feedback=args.feedback.strip()), resume=True, images=images)
@@ -478,7 +447,7 @@ def main(argv: list[str] | None = None) -> int:
     revise.add_argument("--feedback", required=True)
     revise.set_defaults(handler=command_revise)
     rebuild = commands.add_parser("rebuild")
-    for flag in ("--new-copy", "--new-plan", "--recollect", "--new-description"):
+    for flag in ("--new-copy", "--new-description"):
         rebuild.add_argument(flag, action="store_true")
     rebuild.set_defaults(handler=command_rebuild)
     commands.add_parser("publish").set_defaults(handler=command_publish)
