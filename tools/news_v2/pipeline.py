@@ -277,7 +277,7 @@ def build(job: Job, *, new_copy: bool) -> list[Path]:
             or existing.get("secondary_source_images", []) != plan.secondary_source_images):
         run(job, [PY, "tools/news/generate_carousel_copy.py", "--tweet-json", str(job.tweet), "--post-metadata",
                   str(job.primary.with_suffix(".json")), "--description-file", str(job.finalized), "--output",
-                  str(job.copy)], "card text")
+                  str(job.copy), "--research-brief", str(job.brief)], "card text")
     if job.package.is_dir():
         shutil.rmtree(job.package)
     run(job, [PY, "tools/news/generate_carousel.py", "--tweet-json", str(job.tweet), "--primary-image", str(job.primary),

@@ -38,6 +38,23 @@ Each segment must communicate one distinct and important fact, development,
 consequence, or piece of context that is not already stated in the headline.
 Do not repeat or closely paraphrase the headline's claim in any segment.
 
+Write for the reader, not for an engineer reviewing the work. Before each
+segment, ask: what would a reader who just saw the headline want to know next,
+and could use? In this order of priority:
+1. What it does for them: what the model, tool, product or change can actually
+   do, and the result that matters to a user (how much better, faster, cheaper,
+   or what it now allows or refuses).
+2. How they get it or use it: where it is (Hugging Face, GitHub, an app, a
+   website, an API, a store), whether it is free or what it costs, the license,
+   what hardware or memory it needs, when and where it is available.
+3. What it means for them: who is affected, what to update, check or turn off,
+   what changes for people who use the thing.
+4. Only then the wider context or what happens next.
+How something was made (training details, tensor or layer counts, the GPUs or
+hours used to build it, download and upload times, internal method names) does
+not belong on a card unless the story is about exactly that or a reader can act
+on it. A segment a reader cannot use or repeat to a friend is the wrong segment.
+
 How each segment should read:
 - Lead with the concrete thing: the number, the named product, game, chip, app
   or model, the person or company, or what actually happened.
@@ -47,10 +64,9 @@ How each segment should read:
 - Prefer hard numbers, names and specifics to adjectives.
 - Say what it means for the reader when the sources support it: who is
   affected, what they can now do, what they should check or update.
-- Order the segments as a story: the strongest supporting detail first, then
-  how it works or how it happened, then the context, then what happens next or
-  what it means. The last segment should leave the reader with the consequence,
-  not a loose detail.
+- Order the segments by what the reader needs: what it does first, then how to
+  get or use it, then what it means for them, then context. The last segment
+  should leave the reader with the consequence, not a loose detail.
 - Write each segment so it still makes sense on its own when someone stops
   scrolling on that slide.
 
@@ -203,12 +219,16 @@ def build_prompt(
     return f"""Required descriptions: exactly {count}
 Maximum characters per description: {MAX_SHORT_DESCRIPTION_CHARACTERS}
 
-Split the finalized description into exactly {count} concise story segments in
-narrative order. Aim for roughly 80-110 characters per segment and never exceed
-the stated maximum. Use the tweet text as additional source context. Every
+Write exactly {count} concise segments from the finalized description and the
+tweet text, ordered by what the reader needs (see your instructions). Aim for
+roughly 80-110 characters per segment and never exceed the stated maximum. Every
 segment must add information beyond the headline; do not repeat or closely
-paraphrase the headline's main claim. When only one segment is requested,
-summarize the strongest complementary detail or significance.{pairing}
+paraphrase the headline's main claim. When only one segment is requested, give
+the reader the most useful thing they do not know yet: usually what it does
+plus where to get it or what it costs (for example: "Refuses 2 of 100 harmful
+prompts where stock Ergo refused all of them. Free on Hugging Face as a 626 GB
+download."), or, for news that is not a release, who it affects and what
+changes for them.{pairing}
 
 HEADLINE START
 {headline.strip()}
@@ -319,6 +339,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--post-metadata", type=Path, required=True)
     parser.add_argument("--description-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--research-brief", type=Path,
+                        help="News v2's research-brief.json: its verified facts are added to the source text, so a "
+                             "card can use a fact the caption had no room for.")
     parser.add_argument(
         "--media-plan",
         type=Path,
@@ -359,6 +382,11 @@ def main(argv: list[str] | None = None) -> int:
         headline = read_english_headline(args.post_metadata)
         tweet_text = news_description.read_tweet_text(args.tweet_json)
         source_text = read_english_description(args.description_file)
+        if args.research_brief and args.research_brief.is_file():
+            brief = json.loads(args.research_brief.read_text(encoding="utf-8-sig"))
+            facts = "\n".join(f"- {item['fact']}" for item in brief.get("facts", []) if item.get("fact"))
+            if facts:
+                source_text += f"\n\nVERIFIED FACTS FROM RESEARCH\n{facts}"
         short_descriptions: list[str] = []
         if count:
             news_description.require_api_key()

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 BASE_URL = "https://openrouter.ai/api/v1"
+THINKING_ROOM = 4000  # tokens on top of a script's own output budget, for the model's thinking
 COPY_MODEL = os.getenv("BITS_TODAY_COPY_MODEL", "deepseek/deepseek-v4.1-flash-1017")  # headlines alone use Opus
 
 
@@ -48,10 +49,18 @@ class _Responses:
                **_: Any) -> Response:
         messages = ([{"role": "user", "content": input}] if isinstance(input, str) else
                     [{"role": item.get("role", "user"), "content": chat_content(item.get("content"))} for item in input])
-        response = self.client.chat.completions.create(
-            model=COPY_MODEL, messages=messages, max_tokens=max(int(max_output_tokens or 2000), 1500),
-            extra_body={"usage": {"include": True}})
-        text = (response.choices[0].message.content or "").strip()
+        # The model thinks before it answers; that thinking counts against max_tokens. Short copy budgets (700) ran
+        # out mid-thought and came back empty, so the budget leaves room for both, thinking is kept low, and an
+        # empty answer is asked once more.
+        budget = max(int(max_output_tokens or 2000) + THINKING_ROOM, 6000)
+        response = None
+        for _attempt in range(2):
+            response = self.client.chat.completions.create(
+                model=COPY_MODEL, messages=messages, max_tokens=budget,
+                extra_body={"usage": {"include": True}, "reasoning": {"effort": "low"}})
+            text = (response.choices[0].message.content or "").strip()
+            if text:
+                break
         return Response(output_text=text, output=[], usage=getattr(response, "usage", None))
 
 
