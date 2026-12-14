@@ -90,30 +90,82 @@ def build(job: Job) -> None:
     job.save(title=meme["title"])
 
 
-def command_start(args: argparse.Namespace) -> int:
-    job = job_from_env()
-    # The watcher keeps a session ID per job; memes have no agent session, so the job's own name stands in.
-    job.save(pipeline=WORKFLOW, url=args.url, session_id=f"meme-{job.dir.name}",
-             started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    try:
+def continue_job(job: Job, url: str | None = None) -> dict:
+    """Every step up to the preview; a step whose output is already in the job folder is skipped."""
+    if not job.tweet.is_file():
         progress(job, "fetching")
         job.media.mkdir(exist_ok=True)
-        run(job, [PY, "tools/news/fetch_tweets.py", args.url, "--facebook-language", "english", "--instagram-language",
-                  "english", "--output", str(job.tweet), "--media-dir", str(job.media)], "fetch")
-        tweet = read_json(job.tweet)
-        item = (tweet.get("items") or [{}])[0]
-        if not str(item.get("text", "")).strip() and not (item.get("media") or {}).get("all"):
-            raise StepError("The fetched post has no text or media.")
+        run(job, [PY, "tools/news/fetch_tweets.py", url or job.state()["url"], "--facebook-language", "english",
+                  "--instagram-language", "english", "--output", str(job.tweet), "--media-dir", str(job.media)], "fetch")
+    tweet = read_json(job.tweet)
+    item = (tweet.get("items") or [{}])[0]
+    if not str(item.get("text", "")).strip() and not (item.get("media") or item.get("downloaded_photos")
+                                                       or item.get("quote")):
+        raise StepError("The fetched post has no text or media.")
+    if tweet.get("workflow_type") != WORKFLOW:
         tweet["workflow_type"] = WORKFLOW
         job.tweet.write_text(json.dumps(tweet, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         progress(job, "fetched", f"{len(item.get('downloaded_photos') or [])} photos")
-        meme = write_copy(job)
-        build(job)
+    meme = read_json(job.copy) if job.copy.is_file() else write_copy(job)
+    build(job)
+    return meme
+
+
+def command_start(args: argparse.Namespace) -> int:
+    job = job_from_env()
+    # The watcher keeps a session ID per job; memes have no agent session, so the job's own name stands in.
+    if not job.state().get("url"):
+        job.save(pipeline=WORKFLOW, url=args.url, session_id=f"meme-{job.dir.name}",
+                 started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    try:
+        meme = continue_job(job, args.url)
     except StepError as exc:
         progress(job, "failed", str(exc))
         final_output(f"Meme stopped: {exc}")
         return 1
     final_output(f"Preview ready: {meme['title']}.")
+    return 0
+
+
+def command_repair(args: argparse.Namespace) -> int:
+    """Hand a failed step to a Codex agent, which fixes it and continues the job; never leaves the user stuck."""
+    from tools.news_v2 import repair
+
+    job = job_from_env()
+    receipt = Path(os.getenv("TELEGRAM_PREVIEW_RECEIPT_PATH", "") or job.dir / "missing-receipt")
+    script = "tools/viral/meme_pipeline.py"
+    next_command = {"generating": f"python {script} resume", "revising": f"python {script} resume",
+                    "publishing": f"python {script} publish"}[args.stage]
+    progress(job, "repairing", f"Fixing: {args.error[:240]}")
+    code, summary = repair.run(job.dir, label="meme", stage=args.stage, error=args.error, log=job.log,
+                               next_command=next_command, feedback=args.feedback)
+    log(job, f"repair agent exited {code}: {summary}")
+    if args.stage == "publishing":
+        done = repair.published(job.state())
+    else:
+        if not receipt.is_file():
+            try:  # the agent may have fixed the inputs without continuing; continue for it
+                continue_job(job)
+            except (StepError, ValueError, KeyError) as exc:
+                log(job, f"continuing after the repair failed: {exc}")
+        done = receipt.is_file()
+    if done:
+        final_output(f"Fixed and continued. {summary}".strip())
+        return 0
+    progress(job, "failed", summary or args.error[:300])
+    final_output(summary or f"The repair could not finish the job: {args.error[:300]}")
+    return 1
+
+
+def command_resume(_: argparse.Namespace) -> int:
+    """Continue a stopped job from its first unfinished step (used by `repair` and the Retry button)."""
+    job = job_from_env()
+    try:
+        continue_job(job)
+    except (StepError, ValueError, KeyError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print("Preview sent.")
     return 0
 
 
@@ -135,17 +187,24 @@ def command_publish(_: argparse.Namespace) -> int:
     job = job_from_env()
     facebook_caption = job.captions / "facebook-description.txt"
     instagram_caption = job.captions / "instagram-description.txt"
-    progress(job, "publishing_facebook")
-    result = subprocess.run([PY, "tools/news/publish_facebook.py", "--image", str(job.card), "--message-file",
-                             str(facebook_caption), "--skip-website", "--publish", "--confirm", "yes"],
-                            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    facebook = last_json(result.stdout)
-    if result.returncode != 0 or not facebook.get("facebook_image_urls"):
-        error = (result.stderr.strip() or result.stdout.strip())[-500:]
-        progress(job, "failed", f"Facebook publishing failed: {error}")
-        final_output(f"Facebook publishing failed; nothing was posted to Instagram.\n{error}")
+    if job.state().get("instagram"):
+        final_output(f"Already published.\nFacebook: {job.state()['facebook_link']}\nInstagram: {job.state()['instagram']}")
         return 0
+    facebook = job.state().get("facebook") or {}
+    if not facebook.get("facebook_image_urls"):  # a rerun skips a Facebook post that already went out
+        progress(job, "publishing_facebook")
+        result = subprocess.run([PY, "tools/news/publish_facebook.py", "--image", str(job.card), "--message-file",
+                                 str(facebook_caption), "--skip-website", "--publish", "--confirm", "yes"],
+                                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        facebook = last_json(result.stdout)
+        if result.returncode != 0 or not facebook.get("facebook_image_urls"):
+            error = (result.stderr.strip() or result.stdout.strip())[-500:]
+            progress(job, "failed", f"Facebook publishing failed: {error}")
+            final_output(f"Facebook publishing failed; nothing was posted to Instagram.\n{error}")
+            return 0
+        job.save(facebook=facebook)
     facebook_link = facebook.get("facebook_permalink") or facebook.get("facebook_post_id")
+    job.save(facebook_link=str(facebook_link))
     progress(job, "facebook_done", str(facebook_link))
     progress(job, "publishing_instagram")
     result = subprocess.run([PY, "tools/news/publish_instagram.py", "--image-url", facebook["facebook_image_urls"][0],
@@ -158,6 +217,7 @@ def command_publish(_: argparse.Namespace) -> int:
         final_output(f"Facebook published: {facebook_link}\nInstagram failed (rerun publish to resume): {error}")
         return 0
     instagram_link = instagram.get("instagram_permalink") or instagram.get("instagram_media_id")
+    job.save(instagram=str(instagram_link))
     progress(job, "instagram_done", str(instagram_link))
     final_output(f"Published.\nFacebook: {facebook_link}\nInstagram: {instagram_link}\nWebsite archive: skipped (meme)")
     return 0
@@ -176,6 +236,12 @@ def main(argv: list[str] | None = None) -> int:
     revise.add_argument("--feedback", required=True)
     revise.set_defaults(handler=command_revise)
     commands.add_parser("publish").set_defaults(handler=command_publish)
+    commands.add_parser("resume").set_defaults(handler=command_resume)
+    repair_parser = commands.add_parser("repair")
+    repair_parser.add_argument("--stage", choices=("generating", "revising", "publishing"), required=True)
+    repair_parser.add_argument("--error", required=True)
+    repair_parser.add_argument("--feedback", default="")
+    repair_parser.set_defaults(handler=command_repair)
     args = parser.parse_args(argv)
     try:
         return args.handler(args)

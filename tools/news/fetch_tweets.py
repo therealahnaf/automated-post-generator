@@ -373,6 +373,13 @@ def recover_full_text(
     return tweet
 
 
+def has_content(tweet: dict[str, Any]) -> bool:
+    """A post with no words can still be a post: a photo, a video or a quoted post (a meme is often just an image)."""
+    media = tweet.get("media")
+    return bool((isinstance(media, dict) and (media.get("all") or media.get("photos") or media.get("videos")))
+                or isinstance(tweet.get("quote"), dict))
+
+
 def fetch_tweet(
     url: str,
     *,
@@ -410,7 +417,7 @@ def fetch_tweet(
             f"FxTwitter returned tweet ID {returned_id or 'missing'}; "
             f"expected {expected_id}."
         )
-    if not str(tweet.get("text", "")).strip():
+    if not str(tweet.get("text", "")).strip() and not has_content(tweet):
         raise RuntimeError(f"FxTwitter returned an empty tweet for {canonical_url}.")
     return recover_full_text(
         tweet,
@@ -456,7 +463,7 @@ def fetch_thread(
             f"FxTwitter returned tweet ID {returned_id or 'missing'}; "
             f"expected {expected_id}."
         )
-    if not str(status.get("text", "")).strip():
+    if not str(status.get("text", "")).strip() and not has_content(status):
         raise RuntimeError(f"FxTwitter returned an empty tweet for {canonical_url}.")
 
     normalized_thread: list[dict[str, Any]] = []
@@ -471,7 +478,7 @@ def fetch_thread(
         candidate_id = str(candidate.get("id", "")).strip()
         if not candidate_id or candidate_id in seen_ids:
             continue
-        if not str(candidate.get("text", "")).strip():
+        if not str(candidate.get("text", "")).strip() and not has_content(candidate):
             continue
         seen_ids.add(candidate_id)
         candidate["text_source"] = "fxtwitter_v2"

@@ -15,6 +15,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from tools.news import fit_text
 from tools.news import generate_description as news_description
 
 
@@ -54,8 +55,8 @@ def normalize_hook(value: str) -> str:
     hook = news_description.normalize_source_text(value).strip(" \"'“”")
     if not hook:
         raise ValueError("Hook cannot be empty.")
-    if len(hook) > MAX_HOOK_CHARACTERS:
-        raise ValueError(f"Hook exceeds {MAX_HOOK_CHARACTERS} characters.")
+    if len(hook) > MAX_HOOK_CHARACTERS:  # a long hook is trimmed at a sentence or word, not a reason to stop
+        hook = fit_text.fit(hook, MAX_HOOK_CHARACTERS)
     if len(hook.split()) < 3:
         raise ValueError("Hook is too short.")
     return hook
@@ -65,6 +66,7 @@ def normalize_paragraph(value: str) -> str:
     paragraph = news_description.normalize_source_text(value)
     if not paragraph:
         raise ValueError("Carousel paragraphs cannot be empty.")
+    paragraph = fit_text.fit(paragraph, MAX_PARAGRAPH_CHARACTERS)  # trimmed at a sentence when it runs long
     if not MIN_PARAGRAPH_CHARACTERS <= len(paragraph) <= MAX_PARAGRAPH_CHARACTERS:
         raise ValueError(
             "Each paragraph must contain between "

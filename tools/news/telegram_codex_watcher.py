@@ -83,6 +83,7 @@ PROGRESS_STAGE_LABELS = {
     "instagram_done": "Instagram publishing complete",
     "completed": "Workflow complete",
     "failed": "Workflow stopped",
+    "repairing": "Fixing a problem automatically",
 }
 X_STATUS_URL_RE = re.compile(
     r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[^/\s]+/status/\d+(?:\?[^\s]*)?",
@@ -95,7 +96,13 @@ this turn. After the latest preview has been sent successfully, stop and wait fo
 the user to reply exactly `yes` to that preview in Telegram. The watcher will
 resume this exact Codex session with that approval. Use
 `tools/news/report_progress.py` at every milestone required by AGENTS.md. Do not
-use the unattended automatic-publishing exception."""
+use the unattended automatic-publishing exception.
+
+When a step or script fails, do not end the turn: read its error, fix the cause inside the
+job folder (rerun it with better input, shorten text that is too long, retry a network call
+that dropped) and continue. End without a preview only when the cause is outside the job,
+such as an expired token or a service that is down, and then say exactly what the user
+needs to do."""
 
 
 @dataclass(frozen=True)
@@ -349,19 +356,36 @@ def migrate_queue_offset(config: Config, connection: sqlite3.Connection) -> int:
     return offset
 
 
-def fail_interrupted_jobs(connection: sqlite3.Connection) -> int:
+def fail_interrupted_jobs(connection: sqlite3.Connection) -> list[tuple[int, int, str]]:
+    """Jobs a watcher restart cut off (a deploy, a crash). A revision goes back to its live preview; a first build or
+    a publish is marked failed with a Retry ready. Returns (job, message to reply to, kind) for each, so the watcher
+    can tell the user and offer the Retry button."""
     placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
-    cursor = connection.execute(
-        f"""
-        UPDATE jobs
-        SET status = 'failed', finished_at = ?, updated_at = ?,
-            last_error = 'Watcher restarted during an active Codex turn; manual review required'
-        WHERE status IN ({placeholders})
-        """,
-        (utc_now(), utc_now(), *ACTIVE_STATUSES),
-    )
+    rows = connection.execute(
+        f"SELECT id, status, source_message_id FROM jobs WHERE status IN ({placeholders})", ACTIVE_STATUSES
+    ).fetchall()
+    interrupted = []
+    for row in rows:
+        if row["status"] == "revising":
+            connection.execute(
+                "UPDATE jobs SET status = 'awaiting_approval', updated_at = ?, last_error = ? WHERE id = ?",
+                (utc_now(), "Watcher restarted during a revision; the last preview is still live", row["id"]),
+            )
+            continue
+        kind = "publish" if row["status"] == "publishing" else "start"
+        connection.execute(
+            """
+            UPDATE jobs
+            SET status = 'failed', finished_at = ?, updated_at = ?,
+                last_error = 'Watcher restarted during an active turn'
+            WHERE id = ?
+            """,
+            (utc_now(), utc_now(), row["id"]),
+        )
+        set_setting(connection, f"retry:{row['id']}", json.dumps({"kind": kind, "feedback": ""}))
+        interrupted.append((int(row["id"]), int(row["source_message_id"]), kind))
     connection.commit()
-    return cursor.rowcount
+    return interrupted
 
 
 def telegram_url(config: Config, method: str) -> str:
@@ -679,6 +703,25 @@ def build_revision_prompt(feedback: str) -> str:
     )
 
 
+def repair_prompt(stage: str, error: str, feedback: str | None = None) -> str:
+    """What a Codex workflow's own session is told when one of its steps failed, instead of stopping the job."""
+    goal = {
+        "generating": "finish building the post and deliver the Telegram preview exactly as the workflow requires",
+        "revising": f"apply the user's revision request ({(feedback or '').strip()!r}) and deliver the revised "
+                    "Telegram preview",
+        "publishing": "finish publishing the approved post",
+    }[stage]
+    rule = ("Before publishing anything, check what already went out (the progress events, the publisher receipts in "
+            "the job folder, any Facebook or Instagram IDs in earlier output) and publish only what is missing; never "
+            "post the same thing twice. " if stage == "publishing" else "")
+    return (f"The last step of this job stopped with this error:\n\n{error.strip()[:3000]}\n\n"
+            "Do not stop here. Find the cause, fix it inside $BITS_TODAY_JOB_DIR (correct the job's own files, rerun "
+            "a script with better input, retry a network call that failed), then "
+            f"{goal}. Do not edit the repository's code. {rule}If the cause is outside the job (an expired token, a "
+            "service that is down), stop and say exactly what the user needs to do. End with one line saying what "
+            "was wrong and what you did.")
+
+
 def parse_session_id(path: Path) -> str | None:
     if not path.is_file():
         return None
@@ -747,6 +790,7 @@ def invoke_news_v2(
     paths: tuple[Path, Path, Path, Path],
     job_dir: Path,
     pipeline_name: str = "news-v2",
+    repair: tuple[str, str] | None = None,
 ) -> CodexResult:
     """A script pipeline's turn: news v2 (tools/news_v2/pipeline.py, a fixed chain around one research session)
     or memes (tools/viral/meme_pipeline.py, no agent). Returns the same result shape as a Codex turn, so preview
@@ -754,7 +798,10 @@ def invoke_news_v2(
     stdout_path, stderr_path, final_output_path, receipt_path = paths
     script, state_name, label = SCRIPT_PIPELINES[pipeline_name]
     pipeline = [sys.executable, str(config.repo_dir.joinpath(*script))]
-    if not resume and pipeline_name == "collection":
+    if repair is not None:
+        stage, error = repair
+        command = [*pipeline, "repair", "--stage", stage, "--error", error[:3000], "--feedback", (feedback or "")[:2000]]
+    elif not resume and pipeline_name == "collection":
         command = [*pipeline, "start", "--request", str(job["request_text"])]
     elif not resume:
         match = X_STATUS_URL_RE.search(str(job["request_text"]))
@@ -795,13 +842,17 @@ def invoke_codex(
     reply_to_message_id: int,
     resume: bool,
     feedback: str | None = None,
+    repair: tuple[str, str] | None = None,
+    suffix: str = "",
 ) -> CodexResult:
+    """One turn of a job. With `repair` (stage, error), the turn fixes a failed step instead: script pipelines run their
+    `repair` command, and Codex workflows get a repair prompt in their own session (a fresh one if none exists)."""
     turn = int(job["turn_count"])
     logs_dir = config.state_dir / "logs"
     receipts_dir = config.state_dir / "receipts"
     logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     receipts_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    stem = f"job-{job['id']}-turn-{turn}"
+    stem = f"job-{job['id']}-turn-{turn}{suffix}"
     stdout_path = logs_dir / f"{stem}.jsonl"
     stderr_path = logs_dir / f"{stem}.stderr.log"
     final_output_path = logs_dir / f"{stem}.final.txt"
@@ -809,6 +860,10 @@ def invoke_codex(
     job_dir = config.state_dir / "jobs" / f"job-{job['id']}"
     job_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
+    if repair is not None:
+        repair_text = repair_prompt(repair[0], repair[1], feedback)
+        prompt = repair_text if job["session_id"] else f"{prompt}\n\n{repair_text}"
+        resume = bool(job["session_id"])
     if resume:
         command = [
             *codex_command_prefix(config),
@@ -852,10 +907,11 @@ def invoke_codex(
     if str(job["workflow_type"] or "") in ("meme", "collection"):
         return invoke_news_v2(config, job, prompt=prompt, feedback=feedback, resume=resume, environment=environment,
                               paths=(stdout_path, stderr_path, final_output_path, receipt_path), job_dir=job_dir,
-                              pipeline_name=str(job["workflow_type"]))
-    if news_pipeline_for(config, job, job_dir, first_turn=not resume) == "v2":
+                              pipeline_name=str(job["workflow_type"]), repair=repair)
+    if news_pipeline_for(config, job, job_dir, first_turn=not resume and repair is None) == "v2":
         return invoke_news_v2(config, job, prompt=prompt, feedback=feedback, resume=resume, environment=environment,
-                              paths=(stdout_path, stderr_path, final_output_path, receipt_path), job_dir=job_dir)
+                              paths=(stdout_path, stderr_path, final_output_path, receipt_path), job_dir=job_dir,
+                              repair=repair)
     try:
         with stdout_path.open("w", encoding="utf-8") as stdout_file, stderr_path.open(
             "w", encoding="utf-8"
@@ -1137,16 +1193,67 @@ def notify_failure(
     job_id: int,
     reply_to_message_id: int,
     error: str,
+    retry: tuple[str, str] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> None:
+    """Tell the user a job stopped. With `retry` (kind, feedback) and a connection, the notice carries a Retry button
+    that continues the job from where it stopped: start (building the preview), revise or publish."""
+    markup = None
+    if retry is not None and connection is not None:
+        set_setting(connection, f"retry:{job_id}", json.dumps({"kind": retry[0], "feedback": retry[1]}))
+        connection.commit()
+        markup = {"inline_keyboard": [[{"text": "Retry", "callback_data": f"retry:{job_id}"}]]}
+    ending = ("Tap Retry to continue from where it stopped." if markup else "It will not retry automatically.")
     try:
         send_text(
             session,
             config,
-            f"Watcher job {job_id} stopped safely. {error}. It will not retry automatically.",
+            f"Watcher job {job_id} stopped after an automatic repair attempt. {error.rstrip('.')}. {ending}"
+            if markup else f"Watcher job {job_id} stopped safely. {error}. {ending}",
             reply_to_message_id=reply_to_message_id,
+            reply_markup=markup,
         )
     except RuntimeError as exc:
         print(f"Could not send Telegram failure notice for job {job_id}: {exc}", file=sys.stderr)
+
+
+def progress_since(connection: sqlite3.Connection, job_id: int, after_id: int, stages: tuple[str, ...]) -> bool:
+    marks = ",".join("?" for _ in stages)
+    return connection.execute(
+        f"SELECT 1 FROM job_progress_events WHERE job_id = ? AND id > ? AND stage IN ({marks}) LIMIT 1",
+        (job_id, after_id, *stages),
+    ).fetchone() is not None
+
+
+def last_progress_id(connection: sqlite3.Connection, job_id: int) -> int:
+    row = connection.execute("SELECT MAX(id) FROM job_progress_events WHERE job_id = ?", (job_id,)).fetchone()
+    return int(row[0] or 0)
+
+
+def attempt_repair(
+    session: requests.Session,
+    config: Config,
+    connection: sqlite3.Connection,
+    job_id: int,
+    stage: str,
+    error: str,
+    reply_to_message_id: int,
+    *,
+    base_prompt: str = "",
+    feedback: str | None = None,
+) -> CodexResult | None:
+    """One automatic repair of a failed step (see invoke_codex); None if the repair could not even start."""
+    try:
+        report_progress(session, config, connection, job_id, "repairing", error[:400])
+    except RuntimeError:
+        pass
+    job = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    try:
+        return invoke_codex(config, job, prompt=base_prompt, reply_to_message_id=reply_to_message_id, resume=True,
+                            feedback=feedback, repair=(stage, error), suffix="-repair")
+    except Exception as exc:  # the repair is a second chance; its own failure must not hide the first error
+        print(f"Repair for job {job_id} could not run: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
 
 
 def claim_next_job(connection: sqlite3.Connection) -> sqlite3.Row | None:
@@ -1203,21 +1310,38 @@ def process_claimed_job(
             if not session_id
             else "Codex finished without delivering a Telegram preview"
         )
-        mark_failed(connection, int(job["id"]), error)
-        try:
-            report_progress(
-                session, config, connection, int(job["id"]), "failed", error
-            )
-        except RuntimeError:
-            pass
-        notify_failure(
-            session,
-            config,
-            int(job["id"]),
-            int(job["source_message_id"]),
-            error,
+        if session_id:
+            connection.execute("UPDATE jobs SET session_id = ? WHERE id = ?", (session_id, job["id"]))
+            connection.commit()
+        # A failed step is handed to a repair turn before the job is given up on.
+        repaired = attempt_repair(
+            session, config, connection, int(job["id"]), "generating", error, int(job["source_message_id"]),
+            base_prompt=build_initial_prompt(int(job["id"]), str(job["request_text"]), str(job["workflow_type"]),
+                                             str(job["facebook_language"]), str(job["instagram_language"])),
         )
-        return
+        if repaired is not None and repaired.receipt_path.is_file():
+            result = repaired
+            session_id = repaired.session_id or session_id or str(job["session_id"] or "") or f"job-{job['id']}"
+        else:
+            if repaired is not None:
+                error = read_final_output(repaired.final_output_path) or repaired.error or error
+            mark_failed(connection, int(job["id"]), error)
+            try:
+                report_progress(
+                    session, config, connection, int(job["id"]), "failed", error
+                )
+            except RuntimeError:
+                pass
+            notify_failure(
+                session,
+                config,
+                int(job["id"]),
+                int(job["source_message_id"]),
+                error,
+                retry=("start", ""),
+                connection=connection,
+            )
+            return
 
     connection.execute(
         "UPDATE jobs SET session_id = ?, updated_at = ? WHERE id = ?",
@@ -1495,6 +1619,7 @@ def process_claimed_resume(
         )
     except RuntimeError as exc:
         print(f"Could not update progress for job {job_id}: {exc}", file=sys.stderr)
+    started_at = last_progress_id(connection, job_id)
     result = invoke_codex(
         config,
         claimed,
@@ -1503,17 +1628,57 @@ def process_claimed_resume(
         resume=True,
         feedback=None if approval else message.text,
     )
-    if result.exit_code != 0:
-        error = result.error or "Codex resume failed"
-        mark_failed(connection, job_id, error)
-        try:
-            report_progress(
-                session, config, connection, job_id, "failed", error
+    if approval:
+        failed = result.exit_code != 0 or latest_progress_failure(connection, job_id) is not None
+    else:
+        failed = result.exit_code != 0 or not result.receipt_path.is_file()
+    if failed:
+        error = (latest_progress_failure(connection, job_id) or result.error
+                 or ("Codex resume failed" if result.exit_code != 0
+                     else "Codex accepted the revision but did not deliver a new Telegram preview"))
+        repaired = attempt_repair(session, config, connection, job_id, "publishing" if approval else "revising",
+                                  error, message.message_id, feedback=None if approval else message.text)
+        if repaired is not None and approval:
+            ok = (repaired.exit_code == 0 and latest_progress_failure(connection, job_id) is None
+                  and progress_since(connection, job_id, started_at, ("instagram_done", "completed")))
+        else:
+            ok = repaired is not None and repaired.exit_code == 0 and repaired.receipt_path.is_file()
+        if ok:
+            result = repaired
+        elif not approval:
+            # A revision that cannot be applied never ends the job: the last preview stays live for another reply.
+            reason = (read_final_output(repaired.final_output_path) if repaired is not None else "") or error
+            connection.execute(
+                "UPDATE jobs SET status = 'awaiting_approval', updated_at = ?, last_error = ? WHERE id = ?",
+                (utc_now(), reason[:1000], job_id),
             )
-        except RuntimeError:
-            pass
-        notify_failure(session, config, job_id, message.message_id, error)
-        return
+            connection.commit()
+            try:
+                report_progress(session, config, connection, job_id, "preview",
+                                "Revision not applied; the last preview is still live")
+            except RuntimeError:
+                pass
+            set_setting(connection, f"retry:{job_id}", json.dumps({"kind": "revise", "feedback": message.text}))
+            connection.commit()
+            try:
+                send_text(session, config,
+                          f"That change could not be applied: {reason[:600].rstrip('.')}. Your last preview is still "
+                          "live: reply to it with changes or yes, or tap Retry to try this change again.",
+                          reply_to_message_id=message.message_id,
+                          reply_markup={"inline_keyboard": [[{"text": "Retry", "callback_data": f"retry:{job_id}"}]]})
+            except RuntimeError as exc:
+                print(f"Could not send the revision notice for job {job_id}: {exc}", file=sys.stderr)
+            return
+        else:
+            reason = (read_final_output(repaired.final_output_path) if repaired is not None else "") or error
+            mark_failed(connection, job_id, reason, final_output=reason)
+            try:
+                report_progress(session, config, connection, job_id, "failed", reason[:480])
+            except RuntimeError:
+                pass
+            notify_failure(session, config, job_id, message.message_id, reason[:800], retry=("publish", ""),
+                           connection=connection)
+            return
 
     if result.receipt_path.is_file():
         try:
@@ -1705,12 +1870,17 @@ class UnlimitedJobRunner:
                 file=sys.stderr,
                 flush=True,
             )
+        published = connection.execute(
+            "SELECT 1 FROM job_progress_events WHERE job_id = ? AND stage LIKE 'publishing%' LIMIT 1", (job_id,)
+        ).fetchone()
         notify_failure(
             session,
             self.config,
             job_id,
             reply_to_message_id,
             error,
+            retry=("publish" if published else "start", ""),
+            connection=connection,
         )
 
     def _run_initial(self, job: sqlite3.Row) -> None:
@@ -1818,6 +1988,66 @@ def dispatch_ready_jobs(
         launched += 1
 
 
+def retry_job(
+    session: requests.Session,
+    config: Config,
+    connection: sqlite3.Connection,
+    callback: TelegramCallback,
+    job_id: int,
+    runner: "UnlimitedJobRunner | None",
+) -> None:
+    """The Retry button: continue a stopped job from where it stopped. A first preview is queued again (script
+    pipelines skip the steps already done), a publish runs again (it skips what already went out), and a revision is
+    asked again on the live preview."""
+    job = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    try:
+        saved = json.loads(get_setting(connection, f"retry:{job_id}") or "{}")
+    except json.JSONDecodeError:
+        saved = {}
+    kind = saved.get("kind")
+    answer = lambda text: answer_callback(session, config, callback.callback_id, text)  # noqa: E731
+    if job is None or kind not in ("start", "publish", "revise"):
+        record_event(connection, callback, "ignored_stale_callback", None)
+        answer("There is nothing to retry for this job.")
+        return
+    if kind == "start" and job["status"] == "failed":
+        connection.execute(
+            "UPDATE jobs SET status = 'queued', last_error = NULL, finished_at = NULL, updated_at = ? WHERE id = ?",
+            (utc_now(), job_id),
+        )
+        connection.commit()
+        record_event(connection, callback, "retry_start", job_id)
+        answer("Retrying from where it stopped.")
+        try:
+            report_progress(session, config, connection, job_id, "repairing", "Retrying from where it stopped")
+        except RuntimeError:
+            pass
+        return
+    if kind in ("publish", "revise") and job["status"] in ("failed", "awaiting_approval"):
+        approval = kind == "publish"
+        if job["status"] == "failed":
+            connection.execute("UPDATE jobs SET status = 'awaiting_approval', updated_at = ? WHERE id = ?",
+                               (utc_now(), job_id))
+            connection.commit()
+        claimed = claim_resume_turn(connection, job_id, approval=approval)
+        if claimed is None:
+            answer("This job is already running.")
+            return
+        record_event(connection, callback, f"retry_{kind}", job_id)
+        answer("Publishing again; anything already posted is skipped." if approval else "Trying that change again.")
+        message = TelegramMessage(update_id=callback.update_id, message_id=callback.message_id,
+                                  chat_id=callback.chat_id, sender_id=callback.sender_id,
+                                  text="yes" if approval else str(saved.get("feedback") or ""),
+                                  reply_to_message_id=None, received_at=utc_now())
+        if runner is None:
+            process_claimed_resume(session, config, connection, claimed, message, approval=approval)
+        else:
+            runner.start_resume(claimed, message, approval=approval)
+        return
+    record_event(connection, callback, "ignored_stale_callback", job_id)
+    answer("This job is no longer waiting for a retry.")
+
+
 def handle_update(
     session: requests.Session,
     config: Config,
@@ -1920,6 +2150,10 @@ def handle_update(
             return
         if collection_ui.handles(callback.data):
             collection_ui.handle_callback(sys.modules[__name__], session, config, connection, callback)
+            return
+        retry_match = re.fullmatch(r"retry:(\d+)", callback.data)
+        if retry_match is not None:
+            retry_job(session, config, connection, callback, int(retry_match.group(1)), runner)
             return
         workflow_match = re.fullmatch(
             r"workflow:(\d+):(news|model|product|informative|reel|meme|auto|cancel)",
@@ -2330,9 +2564,13 @@ def watch(config: Config, connection: sqlite3.Connection) -> None:
     migrate_queue_offset(config, connection)
     interrupted = fail_interrupted_jobs(connection)
     if interrupted:
-        print(json.dumps({"interrupted_jobs_marked_failed": interrupted}), flush=True)
+        print(json.dumps({"interrupted_jobs": [job_id for job_id, _, _ in interrupted]}), flush=True)
     runner = UnlimitedJobRunner(config)
     with requests.Session() as session:
+        for job_id, reply_to, kind in interrupted:
+            notify_failure(session, config, job_id, reply_to,
+                           "The watcher restarted while this job was " + ("publishing" if kind == "publish" else "running"),
+                           retry=(kind, ""), connection=connection)
         while True:
             try:
                 dispatch_ready_jobs(config, connection, runner)

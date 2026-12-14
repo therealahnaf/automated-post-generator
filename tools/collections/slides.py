@@ -146,8 +146,10 @@ def video_into(background: Path, video: Path, box: tuple[int, int, int, int], ta
                f"[0:v][vm]overlay={left}:{top},format=yuv420p[out]",
                "-map", "[out]"]
     command += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "128k"] if info["audio"] else []
-    command += ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-r", "30", "-t", f"{seconds:.2f}",
-                "-movflags", "+faststart", str(target)]
+    # Capped at about 5 Mbit/s. At CRF 20 with no cap, slides came out at 18-36 MB each, which slowed Instagram
+    # uploads and pushed a Telegram preview album to 157 MB, past its 50 MB limit.
+    command += ["-c:v", "libx264", "-preset", "medium", "-crf", "22", "-maxrate", "5M", "-bufsize", "10M",
+                "-r", "30", "-t", f"{seconds:.2f}", "-movflags", "+faststart", str(target)]
     subprocess.run(command, check=True)
     mask.unlink(missing_ok=True)
     return target

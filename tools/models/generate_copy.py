@@ -15,6 +15,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from tools.news import fit_text
 from tools.news import generate_description as news_description
 from tools.news import finalize_description as news_finalizer
 
@@ -154,12 +155,8 @@ def parse_short_descriptions(
         description = news_description.normalize_source_text(str(value))
         if not description:
             raise RuntimeError("Model returned an empty short description.")
-        if len(description) > MAX_SHORT_DESCRIPTION_CHARACTERS:
-            raise RuntimeError(
-                "Model returned a short description longer than "
-                f"{MAX_SHORT_DESCRIPTION_CHARACTERS} characters."
-            )
-        descriptions.append(description)
+        # A card that runs a little long is trimmed at a sentence or clause, not a reason to stop the post.
+        descriptions.append(fit_text.fit(description, MAX_SHORT_DESCRIPTION_CHARACTERS))
     return descriptions
 
 

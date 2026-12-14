@@ -22,6 +22,10 @@ try:
     )
 except ImportError:
     from post_language import POST_LANGUAGES, read_platform_language, read_post_language
+try:
+    from . import fit_text
+except ImportError:
+    import fit_text
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -138,6 +142,9 @@ def read_tweet_text(path: Path) -> str:
         raise ValueError(f"Tweet ID is missing in {path}.")
     text = assemble_tweet_source(tweet)
     if not text:
+        if tweet.get("media") or tweet.get("downloaded_photos") or tweet.get("quote"):
+            # A photo- or video-only post: say so, so the copy is written from the image and the research.
+            return "(This post has no text of its own; it is a photo or video post. See the attached media.)"
         raise ValueError(f"Tweet text is empty in {path}.")
     return text
 
@@ -348,22 +355,32 @@ def generate_description(
         token_budgets.append(retry_budget)
 
     last_error: RuntimeError | None = None
+    too_long = ""
     for token_budget in token_budgets:
+        request = prompt
+        if too_long:
+            # The model sometimes runs past the limit (seven news posts stopped on this in a week): ask once for a
+            # shorter rewrite of what it wrote, keeping its facts.
+            request = (f"{prompt}\n\nYour previous description was {len(too_long)} characters; the limit is "
+                       f"{MAX_ENGLISH_DESCRIPTION_CHARACTERS}. Rewrite it in at most "
+                       f"{MAX_ENGLISH_DESCRIPTION_CHARACTERS - 150} characters, keeping its most important facts "
+                       f"and dropping minor detail.\n\nPREVIOUS DESCRIPTION START\n{too_long}\nPREVIOUS DESCRIPTION END")
         response = create_description_response(
             client,
-            prompt=prompt,
+            prompt=request,
             max_output_tokens=token_budget,
         )
         try:
             text = extract_response_text(response)
-            if len(text) > MAX_ENGLISH_DESCRIPTION_CHARACTERS:
-                raise RuntimeError(
-                    "OpenAI returned an English description longer than "
-                    f"{MAX_ENGLISH_DESCRIPTION_CHARACTERS} characters."
-                )
-            return text
         except RuntimeError as exc:
             last_error = exc
+            continue
+        if len(text) <= MAX_ENGLISH_DESCRIPTION_CHARACTERS:
+            return text
+        too_long = text
+    if too_long:
+        # Still long after the rewrite: keep the whole paragraphs or sentences that fit rather than stop the post.
+        return fit_text.fit(too_long, MAX_ENGLISH_DESCRIPTION_CHARACTERS)
     raise last_error or RuntimeError("OpenAI did not return description text.")
 
 

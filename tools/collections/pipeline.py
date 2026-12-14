@@ -121,21 +121,73 @@ def parse_request(text: str) -> tuple[int, str]:
     return int(match.group(1)), match.group(2)
 
 
+def continue_job(job: Job) -> list[Path]:
+    """Title and caption (unless already written), then the slides and the preview."""
+    collection_id = int(job.state()["collection_id"])
+    if not job.copy.is_file():
+        write_copy(job, collection_id)
+    return build(job)
+
+
 def command_start(args: argparse.Namespace) -> int:
     job = job_from_env()
     # The watcher keeps a session ID per job; collections have no agent session, so the job's own name stands in.
-    job.save(pipeline=WORKFLOW, collection_id=args.collection, type=args.type, session_id=f"collection-{job.dir.name}",
-             started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    if not job.state().get("collection_id"):
+        job.save(pipeline=WORKFLOW, collection_id=args.collection, type=args.type,
+                 session_id=f"collection-{job.dir.name}",
+                 started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     try:
-        name = store.get(store.connect(), args.collection).name
+        name = store.get(store.connect(), int(job.state()["collection_id"])).name
         progress(job, "fetched", f"Collection {name}")
-        copy = write_copy(job, args.collection)
-        rendered = build(job)
+        rendered = continue_job(job)
+        copy = read_json(job.copy)
     except (StepError, ValueError) as exc:
         progress(job, "failed", str(exc))
         final_output(f"Collection post stopped: {exc}")
         return 1
     final_output(f"Preview ready: {copy['title']} ({len(rendered)} slides).")
+    return 0
+
+
+def command_repair(args: argparse.Namespace) -> int:
+    """Hand a failed step to a Codex agent, which fixes it and continues the job; never leaves the user stuck."""
+    from tools.news_v2 import repair
+
+    job = job_from_env()
+    receipt = Path(os.getenv("TELEGRAM_PREVIEW_RECEIPT_PATH", "") or job.dir / "missing-receipt")
+    script = "tools/collections/pipeline.py"
+    next_command = {"generating": f"python {script} resume", "revising": f"python {script} resume",
+                    "publishing": f"python {script} publish"}[args.stage]
+    progress(job, "repairing", f"Fixing: {args.error[:240]}")
+    code, summary = repair.run(job.dir, label="collection", stage=args.stage, error=args.error, log=job.log,
+                               next_command=next_command, feedback=args.feedback)
+    log(job, f"repair agent exited {code}: {summary}")
+    if args.stage == "publishing":
+        done = repair.published(job.state())
+    else:
+        if not receipt.is_file():
+            try:  # the agent may have fixed the inputs without continuing; continue for it
+                continue_job(job)
+            except (StepError, ValueError, KeyError) as exc:
+                log(job, f"continuing after the repair failed: {exc}")
+        done = receipt.is_file()
+    if done:
+        final_output(f"Fixed and continued. {summary}".strip())
+        return 0
+    progress(job, "failed", summary or args.error[:300])
+    final_output(summary or f"The repair could not finish the job: {args.error[:300]}")
+    return 1
+
+
+def command_resume(_: argparse.Namespace) -> int:
+    """Continue a stopped job from its first unfinished step (used by `repair` and the Retry button)."""
+    job = job_from_env()
+    try:
+        continue_job(job)
+    except (StepError, ValueError, KeyError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print("Preview sent.")
     return 0
 
 
@@ -356,6 +408,9 @@ def stage(path: Path) -> str:
 
 def command_publish(_: argparse.Namespace) -> int:
     job = job_from_env()
+    if job.state().get("instagram"):  # a rerun never posts twice
+        final_output(f"Already published to Instagram: {job.state()['instagram']}")
+        return 0
     rendered = [Path(path) for path in job.state().get("slides", [])]
     try:
         if len(rendered) < 2 or not all(path.is_file() for path in rendered):
@@ -376,6 +431,7 @@ def command_publish(_: argparse.Namespace) -> int:
         final_output(f"Instagram publishing failed (rerun publish to resume): {error}")
         return 0
     link = instagram.get("instagram_permalink") or instagram["instagram_media_id"]
+    job.save(instagram=str(link))
     progress(job, "instagram_done", str(link))
     store.set_status(store.connect(), int(job.state()["collection_id"]), "posted")
     final_output(f"Published to Instagram: {link}\nFacebook and website: skipped (collection)")
@@ -402,6 +458,12 @@ def main(argv: list[str] | None = None) -> int:
     edit.set_defaults(handler=command_edit)
     commands.add_parser("rebuild").set_defaults(handler=command_rebuild)
     commands.add_parser("publish").set_defaults(handler=command_publish)
+    commands.add_parser("resume").set_defaults(handler=command_resume)
+    repair_parser = commands.add_parser("repair")
+    repair_parser.add_argument("--stage", choices=("generating", "revising", "publishing"), required=True)
+    repair_parser.add_argument("--error", required=True)
+    repair_parser.add_argument("--feedback", default="")
+    repair_parser.set_defaults(handler=command_repair)
     args = parser.parse_args(argv)
     if args.command == "start" and args.request:
         args.collection, args.type = parse_request(args.request)

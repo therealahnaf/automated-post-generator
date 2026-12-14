@@ -8,7 +8,10 @@
                                attached; the agent edits the job's inputs itself and runs `rebuild`
   rebuild [--new-copy] [--new-description]
                                re-render from the job's inputs and resend the preview (the agent's only command)
-  publish                      after `yes`: Facebook, then Instagram with the same hosted images; no agent
+  publish                      after `yes`: Facebook, then Instagram with the same hosted images; no agent. Safe to
+                               rerun: a platform that already has the post is skipped
+  resume                       continue a stopped job from its first unfinished step
+  repair --stage S --error E   a Codex agent fixes a failed step and continues the job
   use v1|v2                    choose which news pipeline new watcher jobs use
 
 The job folder is $BITS_TODAY_JOB_DIR. The Telegram watcher runs these commands; tools/dev/agent.py runs them
@@ -301,35 +304,94 @@ def build(job: Job, *, new_copy: bool) -> list[Path]:
 
 
 # ------------------------------------------------------------------------------------------------- commands
-def command_start(args: argparse.Namespace) -> int:
-    job = job_from_env()
-    job.save(pipeline="v2", url=args.url, started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    try:
+def prepare(job: Job, url: str, brief_path: str | None = None) -> tuple[str, list[Path]]:
+    """Every step up to the preview. A step whose output is already in the job folder is skipped, so `resume` (after a
+    repair or a Retry) continues from where the job stopped instead of starting over."""
+    if not job.tweet.is_file():
         progress(job, "fetching")
         job.media.mkdir(exist_ok=True)
-        run(job, [PY, "tools/news/fetch_tweets.py", args.url, "--facebook-language", "english", "--instagram-language",
+        run(job, [PY, "tools/news/fetch_tweets.py", url, "--facebook-language", "english", "--instagram-language",
                   "english", "--output", str(job.tweet), "--media-dir", str(job.media)], "fetch")
-        tweet = read_json(job.tweet)
-        item = (tweet.get("items") or [{}])[0]
-        if not str(item.get("text", "")).strip():
-            raise StepError("The fetched post has no text.")
+    tweet = read_json(job.tweet)
+    item = (tweet.get("items") or [{}])[0]
+    if not str(item.get("text", "")).strip() and not (item.get("media") or item.get("downloaded_photos")
+                                                       or item.get("quote")):
+        raise StepError("The fetched post has no text or media.")
+    if tweet.get("workflow_type") != "news":
         tweet["workflow_type"] = "news"
         job.tweet.write_text(json.dumps(tweet, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         progress(job, "fetched", f"{len(item.get('downloaded_photos') or [])} photos")
-        brief = research(job, args.url) if not args.brief else json.loads(Path(args.brief).read_text(encoding="utf-8-sig"))
-        if args.brief:
-            shutil.copy2(args.brief, job.brief)
+    if brief_path and not job.brief.is_file():
+        shutil.copy2(brief_path, job.brief)
+    try:
+        brief = research_brief.load(job.brief)
+    except (OSError, ValueError):
+        brief = research(job, url)
+    if not job.finalized.is_file():
         write_description(job, brief)
+    if job.headline.is_file() and read_json(job.headline).get("headline", "").strip():
+        headline = read_json(job.headline)["headline"].strip()
+    else:
         headline = write_headline(job)
-        photos = len(item.get("downloaded_photos") or [])
-        progress(job, "media_ready", f"{photos} photo{'s' if photos != 1 else ''} from the post")
-        slides = build(job, new_copy=True)
+    photos = len(item.get("downloaded_photos") or [])
+    progress(job, "media_ready", f"{photos} photo{'s' if photos != 1 else ''} from the post")
+    return headline, build(job, new_copy=not job.copy.is_file())
+
+
+def command_start(args: argparse.Namespace) -> int:
+    job = job_from_env()
+    if not job.state().get("url"):
+        job.save(pipeline="v2", url=args.url, started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    try:
+        headline, slides = prepare(job, job.state().get("url") or args.url, args.brief)
     except StepError as exc:
         progress(job, "failed", str(exc))
         final_output(f"News v2 stopped: {exc}")
         return 1
     final_output(f"Preview ready: {headline} ({len(slides)} cards).")
     return 0
+
+
+def command_resume(_: argparse.Namespace) -> int:
+    """Continue a stopped job from its first unfinished step (used by `repair` and the Retry button)."""
+    job = job_from_env()
+    try:
+        headline, slides = prepare(job, job.state()["url"])
+    except (StepError, KeyError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Preview sent: {headline} ({len(slides)} cards).")
+    return 0
+
+
+def command_repair(args: argparse.Namespace) -> int:
+    """Hand a failed step to a Codex agent, which fixes it and continues the job; never leaves the user stuck."""
+    from tools.news_v2 import repair
+
+    job = job_from_env()
+    receipt = Path(os.getenv("TELEGRAM_PREVIEW_RECEIPT_PATH", "") or job.dir / "missing-receipt")
+    next_command = {"generating": "python tools/news_v2/pipeline.py resume",
+                    "revising": "python tools/news_v2/pipeline.py rebuild",
+                    "publishing": "python tools/news_v2/pipeline.py publish"}[args.stage]
+    progress(job, "repairing", f"Fixing: {args.error[:240]}")
+    code, summary = repair.run(job.dir, label="news", stage=args.stage, error=args.error, log=job.log,
+                               next_command=next_command, feedback=args.feedback)
+    log(job, f"repair agent exited {code}: {summary}")
+    if args.stage == "publishing":
+        done = repair.published(job.state())
+    else:
+        if not receipt.is_file():
+            try:  # the agent may have fixed the inputs without continuing; continue for it
+                prepare(job, job.state()["url"]) if args.stage == "generating" else build(job, new_copy=False)
+            except (StepError, KeyError, ValueError) as exc:
+                log(job, f"continuing after the repair failed: {exc}")
+        done = receipt.is_file()
+    if done:
+        final_output(f"Fixed and continued. {summary}".strip())
+        return 0
+    progress(job, "failed", summary or args.error[:300])
+    final_output(summary or f"The repair could not finish the job: {args.error[:300]}")
+    return 1
 
 
 def command_rebuild(args: argparse.Namespace) -> int:
@@ -384,18 +446,27 @@ def command_publish(_: argparse.Namespace) -> int:
     slides = [carousel["primary_image"], *carousel["secondary_images"]]
     facebook_caption = job.captions / "facebook-description.txt"
     instagram_caption = job.captions / "instagram-description.txt"
-    progress(job, "publishing_facebook")
-    command = [PY, "tools/news/publish_facebook.py", "--image", slides[0],
-               *[flag for path in slides[1:] for flag in ("--secondary-image", path)],
-               "--message-file", str(facebook_caption), "--publish", "--confirm", "yes"]
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    facebook = last_json(result.stdout)
-    if result.returncode != 0 or not facebook.get("facebook_image_urls"):
-        error = (result.stderr.strip() or result.stdout.strip())[-500:]
-        progress(job, "failed", f"Facebook publishing failed: {error}")
-        final_output(f"Facebook publishing failed; nothing was posted to Instagram.\n{error}")
+    if job.state().get("instagram"):
+        final_output(f"Already published.\nFacebook: {job.state()['facebook_link']}\nInstagram: {job.state()['instagram']}")
         return 0
+    facebook = job.state().get("facebook") or {}
+    if facebook.get("facebook_image_urls"):
+        log(job, "Facebook already has this post; skipping it")
+    else:
+        progress(job, "publishing_facebook")
+        command = [PY, "tools/news/publish_facebook.py", "--image", slides[0],
+                   *[flag for path in slides[1:] for flag in ("--secondary-image", path)],
+                   "--message-file", str(facebook_caption), "--publish", "--confirm", "yes"]
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        facebook = last_json(result.stdout)
+        if result.returncode != 0 or not facebook.get("facebook_image_urls"):
+            error = (result.stderr.strip() or result.stdout.strip())[-500:]
+            progress(job, "failed", f"Facebook publishing failed: {error}")
+            final_output(f"Facebook publishing failed; nothing was posted to Instagram.\n{error}")
+            return 0
+        job.save(facebook=facebook)
     facebook_link = facebook.get("facebook_permalink") or facebook.get("facebook_post_id")
+    job.save(facebook_link=str(facebook_link))
     progress(job, "facebook_done", str(facebook_link))
     urls = facebook["facebook_image_urls"]
     progress(job, "publishing_instagram")
@@ -411,6 +482,7 @@ def command_publish(_: argparse.Namespace) -> int:
         final_output(f"Facebook published: {facebook_link}\nInstagram failed (rerun publish to resume): {error}")
         return 0
     instagram_link = instagram.get("instagram_permalink") or instagram.get("instagram_media_id")
+    job.save(instagram=str(instagram_link))
     progress(job, "instagram_done", str(instagram_link))
     final_output(f"Published.\nFacebook: {facebook_link}\nInstagram: {instagram_link}\n"
                  f"Website archive: {json.dumps(archive) if archive else 'n/a'}")
@@ -451,6 +523,12 @@ def main(argv: list[str] | None = None) -> int:
         rebuild.add_argument(flag, action="store_true")
     rebuild.set_defaults(handler=command_rebuild)
     commands.add_parser("publish").set_defaults(handler=command_publish)
+    commands.add_parser("resume").set_defaults(handler=command_resume)
+    repair_parser = commands.add_parser("repair")
+    repair_parser.add_argument("--stage", choices=("generating", "revising", "publishing"), required=True)
+    repair_parser.add_argument("--error", required=True)
+    repair_parser.add_argument("--feedback", default="")
+    repair_parser.set_defaults(handler=command_repair)
     use = commands.add_parser("use")
     use.add_argument("version", choices=("v1", "v2"))
     use.set_defaults(handler=command_use)

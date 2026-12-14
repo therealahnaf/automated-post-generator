@@ -8,7 +8,10 @@ import hashlib
 import json
 import mimetypes
 import os
+import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +34,9 @@ TELEGRAM_API_ROOT = "https://api.telegram.org"
 MAX_MESSAGE_CHARACTERS = 4096
 ALLOWED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 ALLOWED_VIDEO_SUFFIXES = {".mp4"}
+SEND_ATTEMPTS = 4  # a dropped connection or a rate limit is retried; a real API error is not
+ALBUM_REQUEST_BYTES = 45 * 1024 * 1024  # Telegram's bots accept at most 50 MB in one upload
+PREVIEW_VIDEO_BYTES = 12 * 1024 * 1024  # larger videos are previewed from a lighter copy (the post keeps the original)
 STAGE_LABELS = {
     "preview": "PREVIEW REVIEW",
     "final": "FINAL PUBLISHING APPROVAL",
@@ -74,6 +80,14 @@ def parse_telegram_response(response: requests.Response) -> Any:
     return payload.get("result")
 
 
+def rewind(files: dict[str, Any] | None) -> None:
+    """Put every upload back at its start, so a retried request sends the whole file again."""
+    for value in (files or {}).values():
+        handle = value[1] if isinstance(value, tuple) and len(value) > 1 else value
+        if hasattr(handle, "seek"):
+            handle.seek(0)
+
+
 def call_telegram(
     session: requests.Session,
     config: TelegramConfig,
@@ -83,20 +97,35 @@ def call_telegram(
     files: dict[str, Any] | None = None,
     timeout: tuple[int, int] = (10, 60),
 ) -> Any:
-    try:
-        response = session.post(
-            method_url(config, method),
-            data=data,
-            files=files,
-            timeout=timeout,
-        )
-    except requests.RequestException as exc:
-        # Do not include the request URL because Telegram embeds the bot token in it.
-        raise RuntimeError(
-            f"Telegram request failed while calling {method}: "
-            f"{type(exc).__name__}."
-        ) from exc
-    return parse_telegram_response(response)
+    """One Bot API call. A dropped connection, a timeout, a 5xx or a 429 rate limit is retried with a pause; a real
+    API error (a bad request, a file that is too large) is raised at once with Telegram's own reason."""
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        rewind(files)
+        try:
+            response = session.post(
+                method_url(config, method),
+                data=data,
+                files=files,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            if attempt < SEND_ATTEMPTS:
+                time.sleep(3 * attempt)
+                continue
+            # Do not include the request URL because Telegram embeds the bot token in it.
+            raise RuntimeError(
+                f"Telegram request failed while calling {method} after {SEND_ATTEMPTS} tries: "
+                f"{type(exc).__name__}."
+            ) from exc
+        if (response.status_code == 429 or response.status_code >= 500) and attempt < SEND_ATTEMPTS:
+            try:
+                wait = int((response.json().get("parameters") or {}).get("retry_after", 0))
+            except ValueError:
+                wait = 0
+            time.sleep(min(max(wait, 3 * attempt), 60))
+            continue
+        return parse_telegram_response(response)
+    raise RuntimeError(f"Telegram request failed while calling {method}.")
 
 
 def verify_bot(
@@ -479,6 +508,36 @@ def split_slides(slides: list[Path]) -> tuple[list[Path], list[Path]]:
     return images, videos
 
 
+def preview_copy(path: Path, folder: Path) -> Path:
+    """A lighter copy of a large video for the Telegram preview only (720 px wide, about 2 Mbit/s); the post itself
+    keeps the full-quality file. Falls back to the original if ffmpeg is missing or fails."""
+    if path.suffix.lower() not in ALLOWED_VIDEO_SUFFIXES or path.stat().st_size <= PREVIEW_VIDEO_BYTES:
+        return path
+    target = folder / f"preview-{path.stem}.mp4"
+    command = ["ffmpeg", "-y", "-nostdin", "-loglevel", "error", "-i", str(path), "-vf", "scale=720:-2",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-maxrate", "2M", "-bufsize", "4M",
+               "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(target)]
+    try:
+        subprocess.run(command, check=True, capture_output=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return path
+    return target if target.is_file() and target.stat().st_size < path.stat().st_size else path
+
+
+def album_batches(slides: list[Path]) -> list[list[int]]:
+    """Slide indexes split into consecutive albums of at most ten items and ALBUM_REQUEST_BYTES each."""
+    batches: list[list[int]] = [[]]
+    size = 0
+    for index, slide in enumerate(slides):
+        item = slide.stat().st_size
+        if batches[-1] and (len(batches[-1]) == 10 or size + item > ALBUM_REQUEST_BYTES):
+            batches.append([])
+            size = 0
+        batches[-1].append(index)
+        size += item
+    return batches
+
+
 def send_album_package(
     session: requests.Session,
     config: TelegramConfig,
@@ -489,37 +548,48 @@ def send_album_package(
     reply_to_message_id: int | None = None,
     platform: str | None = None,
 ) -> dict[str, Any]:
-    """A carousel of photos and videos as one Telegram album, in slide order, then the caption."""
+    """A carousel of photos and videos as Telegram albums in slide order, then the caption. Large videos are previewed
+    from lighter copies, and the slides are split over several albums when one would pass Telegram's upload limit."""
     split_slides(slides)
     description = validate_description(description)
     label = STAGE_LABELS[stage]
     platform_label = f" — {platform.upper()}" if platform else ""
-    media, files, handles = [], {}, []
-    try:
-        for index, slide in enumerate(slides):
-            kind = "video" if slide.suffix.lower() in ALLOWED_VIDEO_SUFFIXES else "photo"
-            name = f"slide{index}"
-            handle = slide.open("rb")
-            handles.append(handle)
-            files[name] = (slide.name, handle, mimetypes.guess_type(slide.name)[0] or "application/octet-stream")
-            entry = {"type": kind, "media": f"attach://{name}"}
-            if kind == "video":
-                entry["supports_streaming"] = True
-            if index == 0:
-                entry["caption"] = f"The Bits Today — {label}{platform_label} — CAROUSEL ({len(slides)} slides)"
-            media.append(entry)
-        messages = call_telegram(
-            session,
-            config,
-            "sendMediaGroup",
-            data={"chat_id": config.chat_id, "media": json.dumps(media), **reply_parameters(reply_to_message_id)},
-            files=files,
-            timeout=(10, 300),
-        )
-    finally:
-        for handle in handles:
-            handle.close()
-    messages = messages if isinstance(messages, list) else [messages]
+    messages: list[dict] = []
+    with tempfile.TemporaryDirectory() as folder:
+        shown = [preview_copy(slide, Path(folder)) for slide in slides]
+        for batch_number, batch in enumerate(album_batches(shown)):
+            media, files, handles = [], {}, []
+            try:
+                for index in batch:
+                    slide = shown[index]
+                    kind = "video" if slide.suffix.lower() in ALLOWED_VIDEO_SUFFIXES else "photo"
+                    name = f"slide{index}"
+                    handle = slide.open("rb")
+                    handles.append(handle)
+                    files[name] = (slide.name, handle, mimetypes.guess_type(slide.name)[0] or "application/octet-stream")
+                    entry = {"type": kind, "media": f"attach://{name}"}
+                    if kind == "video":
+                        entry["supports_streaming"] = True
+                    if index == 0:
+                        entry["caption"] = f"The Bits Today — {label}{platform_label} — CAROUSEL ({len(slides)} slides)"
+                    media.append(entry)
+                if len(media) == 1:
+                    # An album needs two items; a lone slide goes as a single photo or video.
+                    entry, (name, file) = media[0], next(iter(files.items()))
+                    method = "sendVideo" if entry["type"] == "video" else "sendPhoto"
+                    sent = call_telegram(session, config, method,
+                                         data={"chat_id": config.chat_id, "caption": entry.get("caption", ""),
+                                               **reply_parameters(reply_to_message_id)},
+                                         files={entry["type"]: file}, timeout=(10, 300))
+                else:
+                    sent = call_telegram(session, config, "sendMediaGroup",
+                                         data={"chat_id": config.chat_id, "media": json.dumps(media),
+                                               **reply_parameters(reply_to_message_id)},
+                                         files=files, timeout=(10, 300))
+            finally:
+                for handle in handles:
+                    handle.close()
+            messages += sent if isinstance(sent, list) else [sent]
     text_results = [
         call_telegram(session, config, "sendMessage",
                       data={"chat_id": config.chat_id, "text": chunk, "disable_web_page_preview": "true",
